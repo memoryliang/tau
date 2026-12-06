@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Tau：AgentHarness._run() × run_agent_loop() 运行动画</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d;
+    --fg: #e6edf3; --dim: #8b949e;
+    --ui: #58a6ff; --harness: #a371f7; --loop: #3fb950; --provider: #f0883e; --tools: #f85149;
+    --event: #7ee787; --user: #58a6ff; --assistant: #a371f7; --toolmsg: #f0883e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--fg); font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; padding: 20px; }
+  code, .mono { font-family: "SF Mono", Menlo, Consolas, monospace; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .subtitle { color: var(--dim); font-size: 13px; margin-bottom: 16px; }
+
+  /* ── 控制条 ── */
+  .controls { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+  button { background: #21262d; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #30363d; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  .progress { color: var(--dim); font-size: 13px; }
+  .speed { color: var(--dim); font-size: 13px; }
+  .speed select { background: #21262d; color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; }
+
+  /* ── 泳道 ── */
+  .lanes { display: flex; gap: 12px; margin-bottom: 16px; position: relative; }
+  .lane { flex: 1; border: 1px solid var(--border); border-radius: 8px; padding: 10px 8px; text-align: center; background: var(--panel); transition: box-shadow .25s, border-color .25s; min-height: 74px; }
+  .lane .name { font-weight: 600; font-size: 13px; }
+  .lane .desc { color: var(--dim); font-size: 11px; margin-top: 4px; line-height: 1.5; }
+  .lane.active-ui { border-color: var(--ui); box-shadow: 0 0 14px rgba(88,166,255,.35); }
+  .lane.active-harness { border-color: var(--harness); box-shadow: 0 0 14px rgba(163,113,247,.35); }
+  .lane.active-loop { border-color: var(--loop); box-shadow: 0 0 14px rgba(63,185,80,.35); }
+  .lane.active-provider { border-color: var(--provider); box-shadow: 0 0 14px rgba(240,136,62,.35); }
+  .lane.active-tools { border-color: var(--tools); box-shadow: 0 0 14px rgba(248,81,73,.35); }
+  .turn-badge { position: absolute; right: 0; top: -34px; background: #21262d; border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; font-size: 12px; color: var(--dim); }
+  .turn-badge b { color: var(--loop); }
+
+  /* 数据包动画 */
+  #packet { position: absolute; top: 30px; width: 14px; height: 14px; border-radius: 50%; background: var(--event); box-shadow: 0 0 10px var(--event); transition: left .45s ease-in-out, opacity .2s; opacity: 0; z-index: 5; }
+  #packet.req { background: var(--ui); box-shadow: 0 0 10px var(--ui); }
+  #packet.data { background: var(--provider); box-shadow: 0 0 10px var(--provider); }
+  #packet.call { background: var(--tools); box-shadow: 0 0 10px var(--tools); }
+
+  /* ── 面板 ── */
+  .panels { display: grid; grid-template-columns: 1fr 240px 1fr; gap: 12px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+  .panel h2 { font-size: 12px; color: var(--dim); margin-bottom: 8px; text-transform: uppercase; letter-spacing: .05em; }
+  .msg { border-radius: 6px; padding: 6px 9px; font-size: 12px; margin-bottom: 6px; border-left: 3px solid var(--dim); background: #1c2129; animation: slidein .3s; }
+  .msg.user { border-left-color: var(--user); }
+  .msg.assistant { border-left-color: var(--assistant); }
+  .msg.tool { border-left-color: var(--toolmsg); }
+  .msg .role { font-weight: 700; font-size: 11px; margin-bottom: 2px; }
+  .msg.user .role { color: var(--user); }
+  .msg.assistant .role { color: var(--assistant); }
+  .msg.tool .role { color: var(--toolmsg); }
+  .msg .body { color: var(--dim); line-height: 1.5; }
+  .msg.fresh { background: #242c38; }
+  @keyframes slidein { from { transform: translateX(-8px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .empty { color: var(--dim); font-size: 12px; font-style: italic; }
+
+  #queue-steer .qmsg, #queue-follow .qmsg { font-size: 12px; background: #1c2129; border-radius: 6px; padding: 5px 8px; margin-bottom: 5px; border-left: 3px solid var(--user); }
+  .qlabel { font-size: 11px; color: var(--dim); margin: 6px 0 4px; }
+
+  #eventlog { max-height: 380px; overflow-y: auto; }
+  .ev { font-size: 12px; padding: 3px 6px; border-radius: 4px; color: var(--dim); animation: slidein .3s; }
+  .ev:last-child { background: #12261a; color: var(--event); }
+  .ev .idx { color: #484f58; margin-right: 6px; }
+  .indent { padding-left: 18px; }
+
+  /* ── 解说 ── */
+  .caption { margin-top: 14px; background: #1c2129; border: 1px solid var(--border); border-left: 4px solid var(--harness); border-radius: 8px; padding: 12px 14px; min-height: 62px; }
+  .caption .title { font-weight: 700; font-size: 14px; margin-bottom: 4px; }
+  .caption .text { font-size: 13px; color: var(--dim); line-height: 1.7; }
+  .caption .text code { color: var(--event); background: #0d1117; padding: 1px 4px; border-radius: 3px; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>Tau · <code>AgentHarness._run()</code> × <code>run_agent_loop()</code> 运行动画</h1>
+  <div class="subtitle">场景：用户提问「读取 README.md 并总结」，工具执行期间又插话「顺便告诉我行数」（steering）。对应 <code>src/tau_agent/harness.py:199</code> 与 <code>src/tau_agent/loop.py:37</code>。</div>
+
+  <div class="controls">
+    <button class="primary" id="play">▶ 播放</button>
+    <button id="prev">⏮ 上一步</button>
+    <button id="next">⏭ 下一步</button>
+    <button id="reset">↺ 重置</button>
+    <span class="progress" id="progress"></span>
+    <span class="speed">速度 <select id="speed">
+      <option value="2200">慢</option>
+      <option value="1300" selected>中</option>
+      <option value="600">快</option>
+    </select></span>
+  </div>
+
+  <div class="lanes" id="lanes">
+    <div class="turn-badge">当前回合 <b id="turnno">未开始</b></div>
+    <div class="lane" id="lane-ui"><div class="name" style="color:var(--ui)">调用方 / UI</div><div class="desc">async for 消费事件</div></div>
+    <div class="lane" id="lane-harness"><div class="name" style="color:var(--harness)">AgentHarness._run</div><div class="desc">生命周期 · 事件广播 · transcript 修复</div></div>
+    <div class="lane" id="lane-loop"><div class="name" style="color:var(--loop)">run_agent_loop</div><div class="desc">while 回合循环 · 事件翻译 · 工具调度</div></div>
+    <div class="lane" id="lane-provider"><div class="name" style="color:var(--provider)">Provider</div><div class="desc">stream_response 流式响应</div></div>
+    <div class="lane" id="lane-tools"><div class="name" style="color:var(--tools)">Tools</div><div class="desc">read_file 等工具执行</div></div>
+    <div id="packet"></div>
+  </div>
+
+  <div class="panels">
+    <div class="panel"><h2>self._messages（transcript 实时状态）</h2><div id="transcript"><div class="empty">（空）</div></div></div>
+    <div class="panel">
+      <h2>消息队列</h2>
+      <div class="qlabel">steering（_steering_queue）</div><div id="queue-steer"><div class="empty">空</div></div>
+      <div class="qlabel">follow_up（_follow_up_queue）</div><div id="queue-follow"><div class="empty">空</div></div>
+    </div>
+    <div class="panel"><h2>事件流（listeners 先收，yield 后给调用方）</h2><div id="eventlog"></div></div>
+  </div>
+
+  <div class="caption"><div class="title" id="cap-title"></div><div class="text" id="cap-text"></div></div>
+
+<script>
+const U = (t, d) => ({ role: "user", roleText: "UserMessage", text: t, detail: d || "" });
+const A = (t, d) => ({ role: "assistant", roleText: "AssistantMessage", text: t, detail: d || "" });
+const T = (t, d) => ({ role: "tool", roleText: "ToolResultMessage", text: t, detail: d || "" });
+
+const STEPS = [
+{ cap: ["调用 prompt()：惰性，什么都不执行", `调用方调用 <code>harness.prompt("读取 README.md 并总结")</code>。注意：<code>prompt()</code> 是普通函数，返回异步生成器——<b>此刻循环体一行都没跑</b>。它只做了三件事：检查未在运行、修复上次中断的 transcript、把用户消息 append 进 <code>self._messages</code>。`],
+  lane: "ui", msgs: [U("读取 README.md 并总结", "prompt() 时已 append，事件先扣住")] },
+
+{ cap: ["开始迭代：_run 主体启动", `调用方 <code>async for event in …</code> 发出第一次 <code>__anext__()</code>，异步生成器这才真正开始执行 <code>_run()</code> 的函数体。异步生成器是<b>拉模型</b>：没人消费，就什么都不发生。`],
+  lane: "harness", from: "ui", to: "harness", kind: "req" },
+
+{ cap: ["创建本次运行的取消令牌", `<code>signal = SimpleCancellationToken()</code>：每次 run 一个全新令牌，并挂到 <code>self._current_signal</code>。之后外部调用 <code>harness.cancel()</code> 就是设置这个令牌——它只影响<b>当前</b>这次运行。`],
+  lane: "harness" },
+
+{ cap: ["把状态『借』给纯循环", `<code>_run</code> 进入 <code>async for event in run_agent_loop(…)</code>。关键：<code>messages=self._messages</code> 传的是 <b>list 的引用</b>，循环会直接往里 append；同时注入三个回调（steering 队列、follow_up 队列、队列快照），让无状态的循环能『拉取』有状态 harness 的队列。`],
+  lane: "loop", from: "harness", to: "loop", kind: "req" },
+
+{ cap: ["AgentStartEvent：运行开始", `循环先 yield <code>AgentStartEvent</code>。_run 收到后先 <code>await self._notify(event)</code> 广播给所有订阅者（如 TUI），再 <code>yield event</code> 交给直接消费者——<b>listener 永远比调用方先看到事件</b>。`],
+  lane: "harness", from: "loop", to: "harness", kind: "ev",
+  ev: ["AgentStartEvent"] },
+
+{ cap: ["TurnStartEvent(turn=1)：第一回合开始", `进入 while 循环，<code>turn = 1</code>。每个回合 = 一次「模型调用 →（有工具调用则）执行工具」的完整周期。`],
+  lane: "loop", from: "loop", to: "harness", kind: "ev", turn: 1,
+  ev: ["TurnStartEvent(turn=1)"] },
+
+{ cap: ["延迟注入：用户消息事件在此刻补发", `_run 检测到第一个 <code>turn_start</code>，把扣住的 <code>pending_prompt_event</code> 补发为 <code>MessageStartEvent(user)</code> + <code>MessageEndEvent(user)</code>。这样 UI 时间线是：AgentStart → TurnStart → <b>用户气泡出现</b> → 助手开始输出。注意消息本身早在 prompt() 时就进 transcript 了，这里补的只是<b>事件</b>。`],
+  lane: "harness", kind: "ev",
+  ev: ["MessageStartEvent(message_role=\"user\")", "MessageEndEvent(message=UserMessage)", "　↳ 由 _run 注入，非 loop 产生"] },
+
+{ cap: ["发起模型请求", `循环调用 <code>provider.stream_response(messages=…, tools=…, signal=…)</code>，把整个 transcript 发给模型。signal 一并传入，模型流式输出过程中也能被取消。`],
+  lane: "provider", from: "loop", to: "provider", kind: "req", turn: 1 },
+
+{ cap: ["流式翻译：provider 事件 → agent 事件", `provider 逐段吐出 token，循环做<b>事件翻译</b>：<code>ProviderResponseStartEvent → MessageStartEvent</code>，<code>ProviderTextDeltaEvent → MessageDeltaEvent</code>。循环不生产内容，只做协议转换，这就是 tau_ai 与 tau_agent 的解耦点。`],
+  lane: "loop", from: "provider", to: "loop", kind: "ev", turn: 1,
+  ev: ["MessageStartEvent()", "MessageDeltaEvent(delta=\"# Tau\")", "MessageDeltaEvent(delta=\" 是一个…\")", "MessageDeltaEvent(delta=\" …\")"] },
+
+{ cap: ["流结束：助手消息 append 进 transcript", `<code>ProviderResponseEndEvent</code> 携带完整 <code>AssistantMessage</code>。循环直接 <code>messages.append(assistant_message)</code>——改的就是 harness 那个 list！同时 yield <code>MessageEndEvent</code>。这条消息里带着 <code>tool_calls=[read_file]</code>。`],
+  lane: "loop", from: "provider", to: "loop", kind: "data", turn: 1,
+  ev: ["MessageEndEvent(message=AssistantMessage)", "　↳ tool_calls=[read_file]"],
+  msgs: [U("读取 README.md 并总结"), A("（调用工具 read_file）", "tool_calls=[read_file({path: 'README.md'})]")] },
+
+{ cap: ["检测到工具调用 → 进入工具分支", `<code>if not assistant_message.tool_calls:</code> 为假，循环不 break，转去执行 <code>_execute_tool_calls</code>。模型决定先读文件再回答。`],
+  lane: "loop", turn: 1 },
+
+{ cap: ["ToolExecutionStartEvent → 执行工具", `每个工具调用顺序执行：先 yield <code>ToolExecutionStartEvent</code>，再 <code>await tool.execute(arguments, signal=signal)</code>。signal 传给工具，协作式工具可中途自行中止；工具抛异常会被捕获并转成 ok=False 的结果（工具是隔离边界，不让异常炸掉循环）。`],
+  lane: "tools", from: "loop", to: "tools", kind: "call", turn: 1,
+  ev: ["ToolExecutionStartEvent(tool_call=read_file)"] },
+
+{ cap: ["工具结果 append 进 transcript", `结果包装为 <code>ToolResultMessage</code> append 进 messages，并 yield <code>ToolExecutionEndEvent</code>。现在 transcript 满足 OpenAI 约束：每个 tool_call 都有配对的 tool_result。`],
+  lane: "loop", from: "tools", to: "loop", kind: "data", turn: 1,
+  ev: ["ToolExecutionEndEvent(result=ok)"],
+  msgs: [U("读取 README.md 并总结"), A("（调用工具 read_file）", "tool_calls=[read_file]"), T("# Tau …", "content=文件内容, ok=True")] },
+
+{ cap: ["TurnEnd(turn=1) → 检查 steering 队列", `回合结束先 yield <code>TurnEndEvent</code>，然后 drain steering 队列——<b>用户在工具执行期间插话了！</b><code>harness.steer("顺便告诉我行数")</code> 曾把消息放进 <code>_steering_queue</code>，现在回调 <code>get_steering_messages()</code> 把它取出（queue_mode=one_at_a_time 时每次只出队一条）。`],
+  lane: "loop", turn: 1,
+  ev: ["TurnEndEvent(turn=1)"] },
+
+{ cap: ["steering 消息注入 transcript", `插话作为新的 <code>UserMessage</code> append 进 messages，并发出 MessageStart/End + <code>QueueUpdateEvent</code>。然后 <code>turn += 1</code>，while 条件仍成立 → <b>继续下一回合</b>。这就是「方向盘」：不打断当前工具批次，但在模型下次开口前让它看到。`],
+  lane: "loop", turn: 1,
+  ev: ["MessageStartEvent(user)  ← steering 注入", "MessageEndEvent(UserMessage)", "QueueUpdateEvent(steering=[], follow_up=[])"],
+  msgs: [U("读取 README.md 并总结"), A("（调用工具 read_file）", "tool_calls=[read_file]"), T("# Tau …", "ok=True"), U("顺便告诉我行数", "steering 注入")] },
+
+{ cap: ["TurnStartEvent(turn=2)：模型再次被调用", `第二次 <code>stream_response</code>。这次模型看到的 transcript 是：用户问题 + 它自己的工具调用 + 工具结果 + 用户的插话——<b>工具结果和 steering 一起被看见</b>。`],
+  lane: "provider", from: "loop", to: "provider", kind: "req", turn: 2,
+  ev: ["TurnStartEvent(turn=2)"] },
+
+{ cap: ["第二轮流式输出", `同样的事件翻译：Start → Delta × N → End。这次模型直接用文字回答，不再调工具。`],
+  lane: "loop", from: "provider", to: "loop", kind: "ev", turn: 2,
+  ev: ["MessageStartEvent()", "MessageDeltaEvent(delta=\"Tau 是一个…\")", "MessageDeltaEvent(delta=\"（共 120 行）\")"] },
+
+{ cap: ["纯文本回答 append 进 transcript", `<code>AssistantMessage</code>（无 tool_calls）append 进 messages，yield <code>MessageEndEvent</code>。`],
+  lane: "loop", from: "provider", to: "loop", kind: "data", turn: 2,
+  ev: ["MessageEndEvent(message=AssistantMessage)"],
+  msgs: [U("读取 README.md 并总结"), A("（调用工具 read_file）", "tool_calls=[read_file]"), T("# Tau …", "ok=True"), U("顺便告诉我行数"), A("Tau 是一个极简编码代理…（README 共 120 行）", "无 tool_calls → 最终回答")] },
+
+{ cap: ["无工具调用 → 尝试正常结束", `yield <code>TurnEndEvent(turn=2)</code>。然后依次 drain：steering 队列（空）→ follow_up 队列（空）。两个都空 → <code>break</code> 跳出 while。若 follow_up 有消息，则会 <code>turn += 1; continue</code>——follow_up 的语义正是『在本该停止的地方再续一程』。`],
+  lane: "loop", turn: 2,
+  ev: ["TurnEndEvent(turn=2)"] },
+
+{ cap: ["AgentEndEvent：运行结束", `循环最后 yield <code>AgentEndEvent</code>。_run 照常 notify + yield 给调用方，<code>async for</code> 自然耗尽。`],
+  lane: "harness", from: "loop", to: "harness", kind: "ev", turn: 2,
+  ev: ["AgentEndEvent"] },
+
+{ cap: ["finally：清理现场", `无论正常结束、break 还是取消/异常，<code>_run</code> 的 <code>finally</code> 都会执行：若 signal 已取消则补写合成 tool_result 修复 transcript；<code>if self._current_signal is signal</code> 防止误清新运行的令牌；<code>_running = False</code>。harness 回到空闲，可以接受下一次 <code>prompt()</code>。`],
+  lane: "harness", turn: 2 },
+];
+
+const laneIds = { ui: "lane-ui", harness: "lane-harness", loop: "lane-loop", provider: "lane-provider", tools: "lane-tools" };
+const laneCls = { ui: "active-ui", harness: "active-harness", loop: "active-loop", provider: "active-provider", tools: "active-tools" };
+
+let idx = -1, timer = null, playing = false;
+
+function transcriptUpTo(i) {
+  for (let s = i; s >= 0; s--) if (STEPS[s].msgs) return STEPS[s].msgs;
+  return null;
+}
+function eventsUpTo(i) {
+  const out = [];
+  for (let s = 0; s <= i; s++) for (const e of (STEPS[s].ev || [])) out.push(e);
+  return out;
+}
+
+function render(i) {
+  idx = i;
+  const step = i >= 0 ? STEPS[i] : null;
+
+  // lanes
+  document.querySelectorAll(".lane").forEach(l => l.className = "lane");
+  if (step && step.lane && laneIds[step.lane]) {
+    document.getElementById(laneIds[step.lane]).classList.add(laneCls[step.lane]);
+  }
+
+  // packet
+  const pk = document.getElementById("packet");
+  if (step && step.from && step.to) {
+    const a = document.getElementById(laneIds[step.from]).getBoundingClientRect();
+    const b = document.getElementById(laneIds[step.to]).getBoundingClientRect();
+    const box = document.getElementById("lanes").getBoundingClientRect();
+    pk.className = step.kind || "";
+    pk.style.opacity = "1";
+    pk.style.left = (a.left - box.left + a.width / 2 - 7) + "px";
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      pk.style.left = (b.left - box.left + b.width / 2 - 7) + "px";
+    }));
+  } else { pk.style.opacity = "0"; }
+
+  // turn
+  document.getElementById("turnno").textContent = step && step.turn ? "turn " + step.turn : "未开始";
+
+  // transcript
+  const msgs = i >= 0 ? transcriptUpTo(i) : null;
+  const tc = document.getElementById("transcript");
+  tc.innerHTML = "";
+  if (!msgs) tc.innerHTML = '<div class="empty">（空）</div>';
+  else msgs.forEach((m, k) => {
+    const d = document.createElement("div");
+    d.className = "msg " + m.role + (k === msgs.length - 1 && step && step.msgs ? " fresh" : "");
+    d.innerHTML = `<div class="role">${m.roleText}</div><div class="body mono">${m.text}${m.detail ? "<br>" + m.detail : ""}</div>`;
+    tc.appendChild(d);
+  });
+
+  // queues（演示场景：steering 在 step 13 前入队、step 15 出队）
+  const steerEl = document.getElementById("queue-steer");
+  if (i >= 12 && i <= 14) steerEl.innerHTML = '<div class="qmsg">UserMessage("顺便告诉我行数")</div>';
+  else steerEl.innerHTML = '<div class="empty">空</div>';
+  document.getElementById("queue-follow").innerHTML = '<div class="empty">空</div>';
+
+  // events
+  const log = document.getElementById("eventlog");
+  log.innerHTML = "";
+  const evs = i >= 0 ? eventsUpTo(i) : [];
+  evs.forEach((e, k) => {
+    const d = document.createElement("div");
+    d.className = "ev" + (e.startsWith("　") ? " indent" : "");
+    d.innerHTML = `<span class="idx">${String(k + 1).padStart(2, "0")}</span><span class="mono">${e}</span>`;
+    log.appendChild(d);
+  });
+  log.scrollTop = log.scrollHeight;
+
+  // caption
+  document.getElementById("cap-title").textContent = step ? `第 ${i + 1}/${STEPS.length} 步 · ${step.cap[0]}` : "点击 ▶ 播放，或 ⏭ 逐步执行";
+  document.getElementById("cap-text").innerHTML = step ? step.cap[1] : "整个流程演示了一次完整的 agent run：两回合、一次工具调用、一条 steering 插话。";
+  document.getElementById("progress").textContent = `${Math.max(0, i + 1)} / ${STEPS.length}`;
+
+  document.getElementById("play").textContent = playing ? "⏸ 暂停" : "▶ 播放";
+}
+
+function tick() {
+  if (idx < STEPS.length - 1) render(idx + 1);
+  else stop();
+}
+function start() { playing = true; if (!timer) timer = setInterval(tick, currentDelay()); tick(); }
+function stop() { playing = false; clearInterval(timer); timer = null; render(idx); }
+
+document.getElementById("play").onclick = () => playing ? stop() : start();
+document.getElementById("next").onclick = () => { stop(); if (idx < STEPS.length - 1) render(idx + 1); };
+document.getElementById("prev").onclick = () => { stop(); if (idx > 0) render(idx - 1); else render(-1); };
+document.getElementById("reset").onclick = () => { stop(); render(-1); };
+function currentDelay() { return +document.getElementById("speed").value; }
+document.getElementById("speed").onchange = () => { if (timer) { clearInterval(timer); timer = setInterval(tick, currentDelay()); } };
+
+render(-1);
+</script>
+</body>
+</html>
