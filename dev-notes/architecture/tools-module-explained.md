@@ -32,7 +32,7 @@ from __future__ import annotations
 ```
 
 - 三引号 `"""..."""` 紧跟在文件开头，叫**模块级 docstring**（文档字符串），是 Python 惯例的文件说明注释。
-- `from __future__ import annotations`：让整个文件的**类型注解变成"延迟求值"**。Python 默认会在定义时立即执行类型标注，这行声明让所有标注先当作字符串处理。好处之一是可以直接写 `AgentToolResult` 这种"还没定义完就引用自己/后面类"的类型（`ToolExecutor` 的返回类型就引用了后面才定义的类）。
+- `from __future__ import annotations`：让整个文件的**类型注解变成"延迟求值"**。Python 默认会在定义时立即执行类型标注，这行声明让所有标注先当作字符串处理。好处之一是可以直接写 `AgentToolResult` 这种"还没定义完就引用自己/后面类"的类型（`ToolExecutor` 的返回类型就引用了后面才定义的类）。→ **详解见文末附录。**
 
 ```python
 from collections.abc import Awaitable, Mapping
@@ -77,7 +77,92 @@ class ToolExecutor(Protocol):
         ...
 ```
 
-关键点是 `__call__` 这个特殊方法名：Python 中定义了 `__call__` 的对象可以**像函数一样被调用**（称为"可调用对象"）。所以任何满足此协议的对象 `executor`，既可以是普通函数，也可以是带状态的类实例。
+关键点是 `__call__` 这个特殊方法名："像函数一样被调用"这句话值得拆开讲透。
+
+### 背景：Python 里函数也是对象，调用的本质是 `__call__`
+
+```python
+def hello(name):
+    return f"hi, {name}"
+
+print(hello)          # <function hello at 0x...>  ← hello 是一个"函数对象"
+print(hello("tom"))   # hi, tom                    ← 对它加 () 就能调用
+```
+
+Python 里 `x()` 这个调用语法，底层机制是：找到 `x` 身上的 `__call__` 方法，执行 `x.__call__(...)`。普通函数天生自带 `__call__`，所以能被调用。
+
+反过来，普通类的实例默认**不可调用**：
+
+```python
+class Dog:
+    def bark(self):
+        return "汪"
+
+d = Dog()
+d()          # TypeError: 'Dog' object is not callable
+```
+
+### 定义了 `__call__` 的类：实例就能像函数一样被调用
+
+```python
+class Greeter:
+    def __init__(self, greeting):
+        self.greeting = greeting        # 状态存在实例里
+
+    def __call__(self, name):           # 实例被 () 调用时触发
+        return f"{self.greeting}, {name}!"
+
+g = Greeter("你好")     # 创建实例（走 __init__）
+g("小明")               # 像函数一样调用实例！→ '你好, 小明!'
+g("小红")               # → '你好, 小红!'（实例还记着 greeting）
+```
+
+`g("小明")` 完全是 `g.__call__("小明")` 的语法糖。价值在于：**实例能在多次调用之间记住自己的状态**（`self.greeting`），这是普通函数做不到的（除非借助全局变量或闭包）。再比如一个计数器：
+
+```python
+class Counter:
+    def __init__(self):
+        self.count = 0
+
+    def __call__(self):
+        self.count += 1
+        return self.count
+
+c = Counter()
+c(), c(), c()    # (1, 2, 3) —— 实例记得自己被调用过几次
+```
+
+顺带建立知识框架：`__call__` 属于 Python 的**双下划线特殊方法**家族——`len(x)` 触发 `__len__`、`for` 循环触发 `__iter__`、`with` 语句触发 `__enter__`……它们的共同点是**把某种内置语法挂到你的类上**，`__call__` 挂的是"加括号调用"这个语法。
+
+### 对 `ToolExecutor` 意味着什么：三种写法都合格
+
+`ToolExecutor` 是 `Protocol`（结构化接口），只检查一件事：**能不能用这些参数被调用、返回 `Awaitable[AgentToolResult]`**——至于你是函数还是可调用实例，它不管。三种写法都合格：
+
+```python
+# 写法 1：普通异步函数
+async def execute(arguments, signal=None):
+    ...
+
+# 写法 2：工厂函数返回"闭包"——内层函数能读到外层变量（Tau 的实际做法）
+def create_read_tool(cwd):
+    async def execute(arguments, signal=None):
+        path = cwd / arguments["path"]      # cwd 从外层"带进来了"
+        ...
+    return AgentTool(name="read", ..., executor=execute)
+
+# 写法 3：带状态的类实例——__call__ 让实例可调用
+class ReadTool:
+    def __init__(self, cwd):
+        self.cwd = cwd
+
+    async def __call__(self, arguments, signal=None):
+        path = self.cwd / arguments["path"]
+        ...
+
+tool = AgentTool(name="read", ..., executor=ReadTool(cwd))
+```
+
+Tau 目前用的是写法 2：每个 `create_xxx_tool` 工厂函数内部定义 `async def execute`，靠**闭包**（内层函数"记住"外层变量）携带 `cwd` 等配置，见 `src/tau_coding/tools.py:251`（read 工具）；仓库里也有写法 3 的实例（`src/tau_coding/provider_runtime.py:139` 的凭据加载类）。所以开头那句"既可以是普通函数，也可以是带状态的类实例"，说的就是 Protocol 把三种写法一网打尽。
 
 参数和返回值：
 
@@ -190,5 +275,146 @@ class AgentTool:
 - **`async/await`** = 异步并发写法，耗时操作不阻塞。
 - **`X | None`** = 可空类型；**`Mapping`** = 只读字典抽象。
 - **`default_factory=dict`** 规避可变默认值共享陷阱。
+- **`from __future__ import annotations`** = 注解延迟成字符串，支持前向引用（详见文末附录）。
+- **`__call__`** = 双下划线特殊方法：让实例能像函数一样被调用，实例还能借 `self` 记住状态。
 
 整体看，这个文件是典型的"端口-适配器"风格：核心层只认 `AgentTool`/`ToolCall`/`AgentToolResult` 这套中立类型，各家 AI 厂商的差异被挡在适配层外面。
+
+---
+
+## 附录：详解 `from __future__ import annotations`
+
+文件第 3 行的 `from __future__ import annotations` 是全文最"魔法"的一行，值得单独讲透。
+
+### 先弄清楚：什么是"类型注解"（annotation）
+
+Python 是动态类型语言：变量本身没有固定类型，`x = 1` 之后接着写 `x = "hello"` 也完全合法。**类型注解**是给变量、函数参数、返回值标注"期望是什么类型"的提示，解释器默认不强制检查，主要给人、IDE 和检查工具看：
+
+```python
+age: int = 18                    # 变量注解
+
+def greet(name: str) -> str:     # 参数注解 name: str；返回值注解 -> str
+    return f"Hello, {name}"
+```
+
+注解的好处：IDE 能自动补全、跳转定义；mypy/pyright 等工具能在运行前查出类型错误；代码本身就是文档。Tau 项目从头到尾都在用注解。
+
+### 默认行为：注解会在定义时"立即执行"
+
+关键点（很多初学者不知道）：Python 默认会把注解**当作真正的表达式求值**，在类/函数被定义的那一刻就执行，结果存进对象的 `__annotations__` 属性里。
+
+所以下面这段代码会在 `class Task` 被执行（也就是文件被 import）的那一刻崩溃——**哪怕你从来没有调用过 `run`**：
+
+```python
+class Task:
+    def run(self) -> AgentToolResult: ...   # AgentToolResult 还没定义
+# NameError: name 'AgentToolResult' is not defined
+```
+
+因为 Python 要当场把 `AgentToolResult` 当表达式求值，而这个名字还不存在。
+
+这正是 `tools.py` 面临的问题：`ToolExecutor`（第 22 行）的返回类型写了 `Awaitable[AgentToolResult]`，而 `AgentToolResult` 到第 47 行才定义。按默认行为，这个文件连 import 都过不了。
+
+### 这行 import 做了什么：把所有注解变成字符串，延迟求值
+
+在文件开头（docstring 之后、其他 import 之前）加上：
+
+```python
+from __future__ import annotations
+```
+
+整个文件的**所有**类型注解就不再立即求值，而是原封不动地存成**字符串**，等真正需要时（类型检查器、IDE、某些框架）再解析。这就是"延迟求值"（PEP 563，Postponed Evaluation of Annotations）。
+
+对比效果：
+
+```python
+# 没加 future import
+def run() -> AgentToolResult: ...
+# → 定义时就 NameError，文件 import 失败
+
+# 加了 future import
+def run() -> AgentToolResult: ...
+# → 正常！注解被存为字符串
+print(run.__annotations__)   # {'return': 'AgentToolResult'}   ← 注意是字符串，不是类
+```
+
+`from __future__ import X` 叫**未来语句**（future statement）：提前启用某个未来版本才会成为默认的语法行为。这里的 `annotations` 指的就是上面说的"注解延迟求值"。
+
+于是 `tools.py` 的难题迎刃而解：
+
+```python
+class ToolExecutor(Protocol):
+    def __call__(...) -> Awaitable[AgentToolResult]:   # 只是字符串，不求值
+        ...
+```
+
+`AgentToolResult` 此刻只是字符串 `"AgentToolResult"`，自然不报错。类型检查器（mypy/pyright）做全文分析时能正确对上它，IDE 的提示也照常工作。
+
+### 不加它还有别的写法吗？
+
+有——把注解手工写成字符串（叫"前向引用"，forward reference）：
+
+```python
+def run(self) -> "AgentToolResult": ...   # 手动加引号
+```
+
+效果等同，但每个位置都要记得写引号，容易漏。future import 一次声明、全文件生效，更省事。所以现代 Python 项目的普遍做法是**每个文件顶部都加这一行**，几乎零成本地消灭一整类 import 顺序问题（包括 A import B、B 又 import A 的循环引用导致的注解报错）。Tau 项目就是这么做的。
+
+### 使用规则速查
+
+- **位置**：必须是模块 docstring 之后的第一条语句，其他任何 import/代码都不能在它前面，否则 `SyntaxError`。
+- **范围**：只作用于当前文件（写在哪个 `.py` 里就只管哪个文件），不影响其他文件。
+- **对象**：变量注解、函数参数注解、返回值注解，一视同仁全部变字符串。
+- **运行时想要真类型**：用 `typing.get_type_hints(某个类或函数)` 把字符串解析回真正的类型对象。
+
+### 注意事项（什么时候会踩坑）
+
+注解变成字符串后，凡是**在运行时**真正读取注解的工具，都要能解析这些字符串：
+
+- **Pydantic 正是这样的工具**（本文的 `ToolCall`/`AgentToolResult` 就靠它校验数据）。Pydantic 在类创建时会解析注解字符串，要求字符串里引用的名字在**本模块的命名空间里找得到**（也就是本文件 import 过）。本文引用的都是 `str`/`dict`/`JSONValue` 这些本文件可见的名字，所以没问题。但如果注解里写了某个**没在本文件 import 的类型**，Pydantic 解析时就会报错——future import 不会替你 import，它只是推迟了报错的时机。
+- 同理，注解里引用函数局部变量之类运行时解析不到的名字也会失败（较少见）。
+
+顺带补一句历史：这个特性 2017 年提出（PEP 563），原计划从 Python 3.10 起成为默认行为，后因兼容性问题一再推迟；Python 3.14 最终改用另一套方案（PEP 649 惰性求值）让注解天然"变懒"。Tau 要求 Python ≥ 3.12，所以在 3.12/3.13 上这行 import 仍是必需的，即使将来跑在 3.14+ 上保留它也无害。PEP 649 的具体机制见下一小节。
+
+### 延伸：Python 3.14 的新方案（PEP 649）具体是什么？
+
+PEP 563（本文的 future import）和 PEP 649（3.14 起的默认行为）都想解决"注解别在定义时就求值"，但手段完全不同：
+
+| | PEP 563（future import） | PEP 649（Python 3.14 默认） |
+|---|---|---|
+| 定义时做的事 | 把注解存成**字符串** | 把注解表达式打包进一个隐藏函数 `__annotate__`，**暂不执行** |
+| 什么时候求值 | 永远不自动求值 | 第一次访问 `__annotations__` 时才执行，结果缓存起来 |
+| 拿到的注解 | 字符串，要靠 `get_type_hints()` 解析 | **真正的类型对象** |
+| 从不访问注解时 | 无额外开销（只是字符串） | 注解表达式**永远不会执行**（省掉求值成本） |
+| 引用还没定义的名字 | 定义、访问都不报错（永远是字符串） | 定义时不报错；**访问时**名字若还没定义，则 `NameError` |
+
+3.14 上的效果示例（注意和 PEP 563 的区别：不用加 import，也不用写引号，最后拿到的还是真对象）：
+
+```python
+# Python 3.14：不需要 future import，也不需要手写引号
+class TaskRunner:
+    def run(self) -> AgentToolResult: ...     # AgentToolResult 还没定义 → 定义时不报错
+
+class AgentToolResult:                         # 后面才定义
+    ok: bool
+    content: str
+
+# 整个模块加载完之后再访问注解：
+print(TaskRunner.run.__annotations__)
+# {'return': <class 'AgentToolResult'>}   ← 是真正的类对象，不是字符串
+```
+
+注意**时机**：如果在这两个类定义之间就去访问 `TaskRunner.run.__annotations__`，此时 `AgentToolResult` 还不存在，会 `NameError`——PEP 649 只是"推迟求值"，不是"凭空补全"。为了应对各种访问时机，3.14 还配套了 PEP 749：标准库新增 `annotationlib` 模块，Pydantic 这类运行时读注解的工具可以按三种格式取注解——真对象（VALUE）、解析不了的名字给占位 ForwardRef（FORWARDREF）、退化为字符串（STRING）——从而在"名字还没定义"的场合也能优雅降级而不是崩溃。
+
+用两句话总结两者关系：
+
+- PEP 649 是"更好的前向引用"：既不提早求值，又能拿到真对象，还免去了字符串解析那一跳。
+- `from __future__ import annotations` 在 3.14 上**依然支持、行为不变**（注解仍存为字符串），没有被移除。Tau 这类要兼容 3.12/3.13 的项目继续写它，同一份代码在 3.12～3.14+ 上表现一致。
+
+### 小结
+
+- 注解默认在**定义时立即求值** → 引用后面才定义的类型会让文件 import 失败。
+- `from __future__ import annotations` 把全文件注解变成字符串、**延迟到需要时再解析** → 前向引用、循环引用都不再是问题。
+- 用法：docstring 之后的第一条语句，全文件生效。
+- 代价：运行时读取注解的工具（如 Pydantic）要求字符串里的名字在本文件 import 过。
+- **Python 3.14（PEP 649）**：注解默认惰性求值、保留真类型对象；future import 在 3.14 仍受支持，为兼容旧版本继续使用。
